@@ -45,6 +45,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #ifndef FCITX_RIME_NO_DBUS
 #include "rimeservice.h"
@@ -79,7 +80,12 @@ FCITX_CONFIG_ENUM_NAME_WITH_I18N(SwitchInputMethodBehavior, N_("Clear"),
                                  N_("Commit commit preview"))
 
 FCITX_CONFIGURATION(RimeSchemaSelectorConfig,
-                    Option<std::string> items{this, "Items", _("Items"), ""};);
+                    Option<std::string> items{this, "Items", _("Items"), ""};
+                    Option<std::string> userItems{this, "UserItems", _("User Items"), ""};);
+
+FCITX_CONFIGURATION(RimeSchemaSelectorOrderConfig,
+                    Option<std::vector<std::string>> order{
+                        this, "Order", _("Schema Order"), {}};);
 
 FCITX_CONFIGURATION(
     RimeEngineConfig,

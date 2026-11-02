@@ -8,6 +8,7 @@
 #include "notifications_public.h"
 #include "rimeaction.h"
 #include "rimestate.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
@@ -64,6 +65,7 @@ namespace {
 
 // Allow notification for 60secs.
 constexpr uint64_t NotificationTimeout = 60000000;
+constexpr auto SchemaSelectorOrderPath = "conf/rime-schema-selector.conf";
 
 std::unordered_map<std::string, std::unordered_map<std::string, bool>>
 parseAppOptions(rime_api_t *api, RimeConfig *config) {
@@ -511,7 +513,8 @@ void RimeEngine::setSubConfig(const std::string &path,
         deploy();
     } else if (path == "sync") {
         sync(/*userTriggered=*/true);
-    } else if (path == "schema-selector") {
+    } else if (path == "schema-selector" ||
+               path == "schema-selector-order") {
         std::vector<std::pair<bool, std::pair<std::string, std::string>>> rows;
         if (const auto itemsConfig = config.get("Items");
             !itemsConfig ||
@@ -519,12 +522,24 @@ void RimeEngine::setSubConfig(const std::string &path,
             RIME_ERROR() << "Schema selector update ignored: bad item payload.";
             return;
         }
+        RimeSchemaSelectorOrderConfig orderConfig;
+        std::vector<std::string> order;
+        order.reserve(rows.size());
         std::vector<std::string> selected;
         selected.reserve(rows.size());
         for (const auto &row : rows) {
+            order.push_back(row.second.first);
             if (row.first) {
                 selected.push_back(row.second.first);
             }
+        }
+        orderConfig.order.setValue(std::move(order));
+        if (!safeSaveAsIni(orderConfig, SchemaSelectorOrderPath)) {
+            RIME_ERROR() << "Schema selector update failed: could not save order.";
+            return;
+        }
+        if (path == "schema-selector-order") {
+            return;
         }
         if (selected.empty()) {
             RIME_ERROR() << "Schema selector update ignored: empty selection.";
@@ -540,7 +555,9 @@ void RimeEngine::setSubConfig(const std::string &path,
         auto *leversApi = reinterpret_cast<RimeLeversApi *>(module->get_api());
         if (!leversApi || !leversApi->switcher_settings_init ||
             !leversApi->load_settings || !leversApi->save_settings ||
-            !leversApi->select_schemas || !leversApi->custom_settings_destroy) {
+            !leversApi->select_schemas || !leversApi->get_selected_schema_list ||
+            !leversApi->schema_list_destroy ||
+            !leversApi->custom_settings_destroy) {
             RIME_ERROR()
                 << "Schema selector update ignored: levers API unavailable.";
             return;
@@ -552,10 +569,36 @@ void RimeEngine::setSubConfig(const std::string &path,
             return;
         }
         auto *customSettings = reinterpret_cast<RimeCustomSettings *>(settings);
-        if (!leversApi->load_settings(customSettings)) {
+        const auto customFile =
+            StandardPaths::global().userDirectory(StandardPathsType::PkgData) /
+            "rime/default.custom.yaml";
+        if (!leversApi->load_settings(customSettings) &&
+            std::filesystem::exists(customFile)) {
             leversApi->custom_settings_destroy(customSettings);
             RIME_ERROR() << "Schema selector update ignored: failed to load "
-                            "switcher settings.";
+                            "default.custom.yaml.";
+            return;
+        }
+        bool selectionChanged = true;
+        if (const auto changed = config.get("SelectionChanged")) {
+            selectionChanged = changed->value() == "1";
+        } else {
+            RimeSchemaList current{};
+            std::unordered_set<std::string> currentIds;
+            if (leversApi->get_selected_schema_list(settings, &current)) {
+                for (size_t i = 0; i < current.size; i++) {
+                    if (const auto *id = current.list[i].schema_id) {
+                        currentIds.emplace(id);
+                    }
+                }
+                leversApi->schema_list_destroy(&current);
+            }
+            selectionChanged = currentIds !=
+                               std::unordered_set<std::string>(selected.begin(),
+                                                               selected.end());
+        }
+        if (!selectionChanged) {
+            leversApi->custom_settings_destroy(customSettings);
             return;
         }
         std::vector<const char *> schemaIds;
@@ -594,6 +637,7 @@ const Configuration *RimeEngine::getSubConfig(const std::string &path) const {
     if (!leversApi || !leversApi->switcher_settings_init ||
         !leversApi->load_settings || !leversApi->get_available_schema_list ||
         !leversApi->get_selected_schema_list ||
+        !leversApi->get_schema_file_path ||
         !leversApi->schema_list_destroy ||
         !leversApi->custom_settings_destroy) {
         RIME_ERROR() << "Schema selector getSubConfig unavailable: levers API "
@@ -608,16 +652,21 @@ const Configuration *RimeEngine::getSubConfig(const std::string &path) const {
         return nullptr;
     }
     auto *customSettings = reinterpret_cast<RimeCustomSettings *>(settings);
-    if (!leversApi->load_settings(customSettings)) {
+    const auto userDir =
+        StandardPaths::global().userDirectory(StandardPathsType::PkgData) /
+        "rime";
+    if (!leversApi->load_settings(customSettings) &&
+        std::filesystem::exists(userDir / "default.custom.yaml")) {
         leversApi->custom_settings_destroy(customSettings);
-        RIME_ERROR() << "Schema selector getSubConfig failed: load_settings "
-                        "returned false.";
+        RIME_ERROR() << "Schema selector getSubConfig failed: failed to load "
+                        "default.custom.yaml.";
         return nullptr;
     }
 
     RimeSchemaList available{};
     RimeSchemaList selected{};
     std::vector<std::pair<std::string, std::string>> rows;
+    std::vector<std::pair<std::string, std::string>> userRows;
     std::vector<std::string> selectedIds;
     if (leversApi->get_selected_schema_list(settings, &selected)) {
         selectedIds.reserve(selected.size);
@@ -630,37 +679,53 @@ const Configuration *RimeEngine::getSubConfig(const std::string &path) const {
         leversApi->schema_list_destroy(&selected);
     }
     if (leversApi->get_available_schema_list(settings, &available)) {
-        std::unordered_set<std::string> selectedSet(selectedIds.begin(),
-                                                    selectedIds.end());
-        std::unordered_map<std::string, std::string> availableNames;
-        std::vector<std::pair<std::string, std::string>> unselectedRows;
         rows.reserve(available.size);
-        availableNames.reserve(available.size);
-        unselectedRows.reserve(available.size);
+        userRows.reserve(available.size);
         for (size_t i = 0; i < available.size; i++) {
             const auto *id = available.list[i].schema_id;
             const auto *name = available.list[i].name;
             if (!id || !name) {
                 continue;
             }
-            availableNames.emplace(id, name);
-            if (!selectedSet.count(id)) {
-                unselectedRows.emplace_back(id, name);
+            rows.emplace_back(id, name);
+            const auto *filePath =
+                leversApi->get_schema_file_path(reinterpret_cast<RimeSchemaInfo *>(
+                    available.list[i].reserved));
+            if (filePath && std::filesystem::path(filePath).parent_path() ==
+                                userDir) {
+                userRows.emplace_back(id, name);
             }
         }
-        for (const auto &selectedId : selectedIds) {
-            if (auto it = availableNames.find(selectedId);
-                it != availableNames.end()) {
-                rows.emplace_back(it->first, it->second);
-            }
-        }
-        rows.insert(rows.end(), unselectedRows.begin(), unselectedRows.end());
         leversApi->schema_list_destroy(&available);
     }
     leversApi->custom_settings_destroy(customSettings);
 
+    RimeSchemaSelectorOrderConfig orderConfig;
+    readAsIni(orderConfig, SchemaSelectorOrderPath);
+    std::unordered_map<std::string, size_t> positions;
+    const auto &savedOrder = orderConfig.order.value();
+    for (size_t i = 0; i < savedOrder.size(); i++) {
+        positions.emplace(savedOrder[i], i);
+    }
+    const auto inSavedOrder = [&positions](const auto &left,
+                                           const auto &right) {
+        const auto leftPos = positions.find(left.first);
+        const auto rightPos = positions.find(right.first);
+        if (leftPos == positions.end()) {
+            return false;
+        }
+        if (rightPos == positions.end()) {
+            return true;
+        }
+        return leftPos->second < rightPos->second;
+    };
+    std::stable_sort(rows.begin(), rows.end(), inSavedOrder);
+    std::stable_sort(userRows.begin(), userRows.end(), inSavedOrder);
+
     schemaSelectorConfig_.items.setValue(
         encodeSchemaSelectorItems(selectedIds, rows));
+    schemaSelectorConfig_.userItems.setValue(
+        encodeSchemaSelectorItems(selectedIds, userRows));
     return &schemaSelectorConfig_;
 }
 
