@@ -1113,7 +1113,8 @@ void RimeEngine::updateSchemaMenu() {
                     state->selectSchema(schemaId);
                     imAction_->update(ic);
                 });
-            instance_->userInterfaceManager().registerAction(&schemaAction);
+            instance_->userInterfaceManager().registerAction(
+                "fcitx-rime-schema-" + schemaId, &schemaAction);
             schemaMenu_.insertAction(&separatorAction_, &schemaAction);
             updateActionsForSchema(schemaId);
             schemas_.insert(schemaId);
