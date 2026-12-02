@@ -14,6 +14,8 @@
 #include <ctime>
 #include <dirent.h>
 #include <exception>
+#include <fstream>
+#include <iterator>
 #include <fcitx-config/iniparser.h>
 #include <fcitx-config/rawconfig.h>
 #include <fcitx-utils/event.h>
@@ -50,6 +52,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -66,6 +69,104 @@ namespace {
 // Allow notification for 60secs.
 constexpr uint64_t NotificationTimeout = 60000000;
 constexpr auto SchemaSelectorOrderPath = "conf/rime-schema-selector.conf";
+
+std::filesystem::path activeRimeUserDataDir() {
+    const auto dataDir = StandardPaths::global().userDirectory(
+        StandardPathsType::PkgData);
+    const auto legacyDir = dataDir / "rime";
+    const auto profilesDir = dataDir / "rime-profiles";
+    const auto readMarker = [](const std::filesystem::path &path) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(path, error)) {
+            return std::string();
+        }
+        std::ifstream marker(path);
+        std::string value(257, '\0');
+        marker.read(value.data(), value.size());
+        value.resize(marker.gcount());
+        return value;
+    };
+    const auto safeId = [](const std::string &id) {
+        return id.size() > 8 && id.size() <= 80 &&
+               id.compare(0, 8, "profile-") == 0 &&
+               std::all_of(id.begin(), id.end(), [](unsigned char c) {
+                   return (c >= 'a' && c <= 'z') ||
+                          (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') || c == '-';
+               });
+    };
+    const auto resolveDirectory = [&dataDir](
+        const std::filesystem::path &parent, const std::string &name) {
+        const auto directory = parent / name;
+        if (!fs::isdir(directory)) {
+            return std::filesystem::path();
+        }
+        std::error_code error;
+        const auto canonicalRoot = std::filesystem::canonical(dataDir, error);
+        if (error) {
+            return std::filesystem::path();
+        }
+        const auto canonicalParent = std::filesystem::canonical(parent, error);
+        const auto expectedParent =
+            parent == dataDir ? canonicalRoot : canonicalRoot / "rime-profiles";
+        if (error || canonicalParent != expectedParent) {
+            return std::filesystem::path();
+        }
+        const auto canonicalDirectory =
+            std::filesystem::canonical(directory, error);
+        if (!error && canonicalDirectory.filename() == name &&
+            canonicalDirectory.parent_path() == canonicalParent) {
+            return directory;
+        }
+        return std::filesystem::path();
+    };
+
+    const auto activeMarker = dataDir / ".rime-active-profile";
+    std::error_code error;
+    const bool hasActiveMarker = std::filesystem::exists(activeMarker, error);
+    if (error) {
+        return legacyDir;
+    }
+    if (hasActiveMarker) {
+        const auto relativePath = readMarker(activeMarker);
+        if (relativePath == "rime") {
+            return legacyDir;
+        }
+        constexpr std::string_view nestedPrefix = "rime-profiles/";
+        const bool nested =
+            relativePath.compare(0, nestedPrefix.size(), nestedPrefix) == 0;
+        const auto name =
+            nested ? relativePath.substr(nestedPrefix.size()) : relativePath;
+        if (relativePath.size() > 256 || name.empty() || name.front() == '.' ||
+            name == "rime-profiles" ||
+            std::any_of(name.begin(), name.end(), [](unsigned char c) {
+                return c < 0x20 || c == 0x7f || c == '/' || c == '\\';
+            })) {
+            return legacyDir;
+        }
+        const auto &parent = nested ? profilesDir : dataDir;
+        if (!safeId(name) &&
+            (nested || !safeId(readMarker(parent / name / ".profile-id")))) {
+            return legacyDir;
+        }
+        if (const auto directory = resolveDirectory(parent, name);
+            !directory.empty()) {
+            return directory;
+        }
+        return legacyDir;
+    }
+
+    const auto id = readMarker(profilesDir / "active");
+    if (safeId(id)) {
+        for (const auto &parent : {dataDir, profilesDir}) {
+            if (const auto directory = resolveDirectory(parent, id);
+                !directory.empty()) {
+                return directory;
+            }
+        }
+    }
+    return legacyDir;
+}
 
 std::unordered_map<std::string, std::unordered_map<std::string, bool>>
 parseAppOptions(rime_api_t *api, RimeConfig *config) {
@@ -261,7 +362,7 @@ RimeEngine::RimeEngine(Instance *instance)
     deployAction_.setShortText(_("Deploy"));
     deployAction_.connect<SimpleAction::Activated>([this](InputContext *ic) {
         deploy();
-        auto *state = this->state(ic);
+        auto *state = ic ? this->state(ic) : nullptr;
         if (state && ic->hasFocus()) {
             state->updateUI(ic);
         }
@@ -346,9 +447,7 @@ RimeEngine::~RimeEngine() {
 void RimeEngine::rimeStart(bool fullcheck) {
     RIME_DEBUG() << "Rime Start (fullcheck: " << fullcheck << ")";
 
-    auto userDir =
-        StandardPaths::global().userDirectory(StandardPathsType::PkgData) /
-        "rime";
+    auto userDir = activeRimeUserDataDir();
     RIME_DEBUG() << "Rime data directory: " << userDir;
     if (!fs::makePath(userDir)) {
         if (!fs::isdir(userDir)) {
@@ -569,9 +668,7 @@ void RimeEngine::setSubConfig(const std::string &path,
             return;
         }
         auto *customSettings = reinterpret_cast<RimeCustomSettings *>(settings);
-        const auto customFile =
-            StandardPaths::global().userDirectory(StandardPathsType::PkgData) /
-            "rime/default.custom.yaml";
+        const auto customFile = activeRimeUserDataDir() / "default.custom.yaml";
         if (!leversApi->load_settings(customSettings) &&
             std::filesystem::exists(customFile)) {
             leversApi->custom_settings_destroy(customSettings);
@@ -652,9 +749,7 @@ const Configuration *RimeEngine::getSubConfig(const std::string &path) const {
         return nullptr;
     }
     auto *customSettings = reinterpret_cast<RimeCustomSettings *>(settings);
-    const auto userDir =
-        StandardPaths::global().userDirectory(StandardPathsType::PkgData) /
-        "rime";
+    const auto userDir = activeRimeUserDataDir();
     if (!leversApi->load_settings(customSettings) &&
         std::filesystem::exists(userDir / "default.custom.yaml")) {
         leversApi->custom_settings_destroy(customSettings);

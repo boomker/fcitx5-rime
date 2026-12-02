@@ -64,7 +64,7 @@ msgstr "提交预编码"
 
 #: src/rimeengine.h:78
 msgid "Commit commit preview"
-msgstr "预览首个候选词"
+msgstr "提交候选词"
 
 #: src/rimeengine.h:81
 msgid "Items"
@@ -84,7 +84,7 @@ msgstr "切换输入法时的行为"
 
 #: src/rimeengine.h:98
 msgid "User data dir"
-msgstr "用户数据目录"
+msgstr "数据目录管理"
 
 #: src/rimeengine.h:108 src/rimeengine.cpp:282
 msgid "Schema Selector"
